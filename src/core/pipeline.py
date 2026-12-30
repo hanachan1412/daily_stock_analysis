@@ -2698,6 +2698,71 @@ class StockAnalysisPipeline:
 
         return context
 
+    def _prewarm_daily_market_contexts(
+        self,
+        stock_codes: List[str],
+        *,
+        analysis_targets: Optional[List[AnalysisTarget]] = None,
+        current_time: Optional[datetime] = None,
+    ) -> None:
+        """Generate each distinct market context once, outside per-stock budgets.
+
+        Mirrors the (market, target_date) derivation in ``analyze_stock`` so the
+        per-stock ``_load_daily_market_context`` calls hit the service cache
+        instead of generating (or waiting on the generation lock) inside the
+        single-stock timeout window. Failures only log; stock analysis still
+        proceeds without market context, as before.
+        """
+        seen = set()
+        for idx, code in enumerate(stock_codes):
+            target = (
+                analysis_targets[idx]
+                if analysis_targets is not None and idx < len(analysis_targets)
+                else None
+            )
+            try:
+                is_index = (
+                    target is not None
+                    and target.asset_type == ParseStatus.INDEX
+                )
+                market = (
+                    "cn"
+                    if is_index
+                    else get_market_for_stock(normalize_stock_code(code))
+                )
+                market_phase_context = build_market_phase_context(
+                    market=market,
+                    current_time=current_time,
+                    trigger_source=self.query_source,
+                    analysis_phase=getattr(self, "analysis_phase", "auto"),
+                )
+                market_phase_context_dict = market_phase_context.to_dict()
+                target_date = self._coerce_daily_market_context_date(
+                    getattr(market_phase_context, "effective_daily_bar_date", None)
+                    or market_phase_context_dict.get("effective_daily_bar_date")
+                )
+                if target_date is None:
+                    target_date = get_effective_trading_date(
+                        market,
+                        current_time=current_time,
+                    )
+                key = (market, target_date)
+                if key in seen:
+                    continue
+                seen.add(key)
+                logger.info(
+                    "Prewarming daily market context: market=%s target_date=%s",
+                    market,
+                    target_date,
+                )
+                self._load_daily_market_context(market, target_date=target_date)
+            except Exception as exc:
+                logger.warning(
+                    "Daily market context prewarm failed for %s, continuing: %s",
+                    code,
+                    exc,
+                )
+
     def _load_daily_market_context(
         self,
         market: str,
@@ -4775,7 +4840,18 @@ class StockAnalysisPipeline:
 
         # 冻结本轮运行的统一参考时间，避免跨市场收盘边界时同批股票使用不同目标交易日。
         resume_reference_time = current_time or datetime.now(timezone.utc)
-        
+
+        # 预热每日市场综述：综述生成可能撞上 LLM 慢响应/503，若在单股任务内
+        # 生成或等锁，会吃光单股超时预算，导致个股 LLM 无时间执行。提前在
+        # 提交任务前按 distinct (market, target_date) 生成一次并缓存，
+        # 后续个股直接命中缓存。
+        if not dry_run:
+            self._prewarm_daily_market_contexts(
+                stock_codes,
+                analysis_targets=analysis_targets,
+                current_time=resume_reference_time,
+            )
+
         per_stock_timeout = max(
             0,
             int(getattr(self.config, "per_stock_timeout_seconds", 300) or 0),

@@ -179,6 +179,14 @@ def get_current_stock_cancellation() -> Optional[StockCancellationToken]:
     return _STOCK_EXECUTION_CTX.get()
 
 
+def current_stock_remaining_seconds() -> Optional[float]:
+    """Seconds left in the current stock's timeout budget, if any."""
+    token = get_current_stock_cancellation()
+    if token is None:
+        return None
+    return token.remaining_seconds()
+
+
 def is_current_stock_cancelled() -> bool:
     token = get_current_stock_cancellation()
     return token is not None and token.is_worker_cancelled()

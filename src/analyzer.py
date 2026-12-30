@@ -50,7 +50,11 @@ from src.config import (
     get_explicit_llm_channel_model_provider,
     resolve_news_window_days,
 )
-from src.core.stock_execution_context import is_current_stock_cancelled, raise_if_stock_cancelled
+from src.core.stock_execution_context import (
+    current_stock_remaining_seconds,
+    is_current_stock_cancelled,
+    raise_if_stock_cancelled,
+)
 from src.llm.hermes import (
     HERMES_CHANNEL_NAME,
     build_hermes_redaction_values,
@@ -4297,8 +4301,42 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         last_usage: Dict[str, Any] = {}
         effective_system_prompt = system_prompt or self.TEXT_SYSTEM_PROMPT
         router_model_names = set(get_configured_llm_models(config.llm_model_list))
-        for model in models_to_try:
+
+        # Per-attempt timeout budget: a slow/503-ing primary model must not
+        # consume the whole single-stock window and starve the fallback.
+        # Total budget is bounded by the caller's timeout and by the time
+        # left in the current stock's budget (minus a small reserve for
+        # post-processing); with neither bound, cap the chain at 240s.
+        _budget_candidates = []
+        if requested_timeout not in (None, ""):
+            try:
+                _budget_candidates.append(float(requested_timeout))
+            except (TypeError, ValueError):
+                pass
+        _stock_remaining = current_stock_remaining_seconds()
+        if _stock_remaining is not None:
+            _budget_candidates.append(max(0.0, _stock_remaining - 10.0))
+        _total_budget = min(_budget_candidates) if _budget_candidates else 240.0
+        _budget_deadline = time.monotonic() + _total_budget
+
+        def _model_budget(models_left: int) -> float:
+            remaining = _budget_deadline - time.monotonic()
+            if remaining <= 0:
+                return 0.0
+            share = remaining / max(1, models_left)
+            return max(0.0, min(90.0, max(20.0, share), remaining))
+
+        for _model_index, model in enumerate(models_to_try):
             raise_if_stock_cancelled()
+            _attempt_budget = _model_budget(len(models_to_try) - _model_index)
+            if _attempt_budget <= 0:
+                logger.warning(
+                    "[LiteLLM] LLM timeout budget exhausted before trying %s; "
+                    "skipping remaining model(s)",
+                    model,
+                )
+                break
+            _attempt_started = time.monotonic()
             last_model = model
             origins = route_deployment_origins(config.llm_model_list, model)
             model_stream = bool(stream and not origins.has_hermes)
@@ -4354,8 +4392,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         {"role": "user", "content": prompt},
                     ],
                 }
-                if requested_timeout not in (None, ""):
-                    call_kwargs["timeout"] = requested_timeout
+                call_kwargs["timeout"] = _attempt_budget
                 uses_router = (
                     (use_channel_router and self._router and model in router_model_names)
                     or (self._router and model == config.litellm_model and not use_channel_router)
@@ -4411,8 +4448,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 )
                 hint_result = apply_prompt_cache_hints(call_kwargs, route_context, config)
                 call_kwargs = hint_result.call_kwargs
-                if requested_timeout not in (None, ""):
-                    call_kwargs["timeout"] = requested_timeout
+                call_kwargs["timeout"] = _attempt_budget
                 if hint_result.diagnostics:
                     logger.debug("[PromptCache] %s", hint_result.diagnostics)
 
@@ -4431,7 +4467,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                                 router_model_names=router_model_names,
                             ),
                             model=model,
-                            call_kwargs={**call_kwargs, "stream": True},
+                            call_kwargs={**call_kwargs, "stream": True, "timeout": max(5.0, _attempt_budget * 0.6)},
                             model_list=recovery_model_list,
                             cache_recovery=False,
                             logger=logger,
@@ -4514,6 +4550,12 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         response_validator(_stream_text)
                     return _stream_text, actual_model, _stream_usage
 
+                _remaining_attempt = _attempt_budget - (time.monotonic() - _attempt_started)
+                if _remaining_attempt <= 5.0:
+                    raise TimeoutError(
+                        f"{model} attempt budget exhausted ({_attempt_budget:.0f}s); "
+                        "moving to next model"
+                    )
                 response = call_litellm_with_param_recovery(
                     lambda kwargs: self._dispatch_litellm_completion(
                         model,
@@ -4523,7 +4565,7 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         router_model_names=router_model_names,
                     ),
                     model=model,
-                    call_kwargs=call_kwargs,
+                    call_kwargs={**call_kwargs, "timeout": _remaining_attempt},
                     model_list=recovery_model_list,
                     logger=logger,
                 )
